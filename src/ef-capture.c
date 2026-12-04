@@ -40,20 +40,6 @@ static void capture_push(struct capture *c) {
     p->next = c;
 }
 
-static struct capture * capture_by_pid(pid_t pid) {
-    struct capture *p = HEAD;
-
-    while (p) {
-        if (p->pid == pid)
-            return p;
-
-        p = p->next;
-    }
-
-    return 0;
-}
-
-
 int capture_add(char *s) {
     // <if>,[<snaplen>],[<sync>],[<file>]
     const char *s_elements[5] = {};
@@ -154,36 +140,6 @@ int capture_add(char *s) {
     return 0;
 }
 
-void signal_empty(int sig) {
-}
-
-void signal_child(int sig) {
-    struct capture *c;
-    int status;
-    pid_t p;
-
-    while (1) {
-        p = waitpid(-1, &status, WNOHANG);
-        if (p <= 0)
-            return;
-
-        c = capture_by_pid(p);
-        if (c) {
-            if (WIFEXITED(status)) {
-                int res = WEXITSTATUS(status);
-                c->running = 0;
-                if (c->res == 0)
-                    c->success = 1;
-                po("PID %d exited with code %d\n", p, res);
-            } else if (WIFSIGNALED(status)) {
-                int s = WTERMSIG(status);
-                c->running = 0;
-                po("PID %d exited with signal %d\n", p, s);
-            }
-        }
-    }
-}
-
 static void capture_execl(const char *c) {
     execl("/bin/bash", "bash", "-c", c, (char *) NULL);
     _exit(127);
@@ -233,8 +189,6 @@ static void capture_err_read(struct capture *c) {
 static int capture_start(struct capture *c) {
     int fds[2];
     int pid;
-
-    signal(SIGCHLD, &signal_child);
 
     if (pipe2(fds, O_CLOEXEC) < 0) {
         pe("pipe2: %s\n", strerror(errno));
@@ -291,34 +245,41 @@ static int capture_time_left(const struct timespec *end, struct timespec *left) 
     return 1;
 }
 
-static void capture_wait_listening(int timeout_ms) {
-    struct timespec ts_end, ts_left;
+static int capture_poll(const struct timespec *end,
+                        int (*want)(struct capture *)) {
+    struct timespec left;
     struct pollfd pfds[100];
     struct capture *p;
-    int n;
+    int n = 0;
 
-    capture_deadline(timeout_ms, &ts_end);
+    for (p = HEAD; p && n < 100; p = p->next) {
+        if (!want(p))
+            continue;
 
-    while (1) {
-        n = 0;
-        for (p = HEAD; p && n < 100; p = p->next) {
-            if (!capture_pending(p))
-                continue;
-
-            pfds[n].fd = p->err_fd;
-            pfds[n].events = POLLIN;
-            n++;
-        }
-
-        if (n == 0 || !capture_time_left(&ts_end, &ts_left))
-            break;
-
-        if (ppoll(pfds, n, &ts_left, NULL) < 0 && errno != EINTR)
-            break;
-
-        for (p = HEAD; p; p = p->next)
-            capture_err_read(p);
+        pfds[n].fd = p->err_fd;
+        pfds[n].events = POLLIN;
+        n++;
     }
+
+    if (n == 0 || !capture_time_left(end, &left))
+        return 0;
+
+    if (ppoll(pfds, n, &left, NULL) < 0 && errno != EINTR)
+        return 0;
+
+    for (p = HEAD; p; p = p->next)
+        capture_err_read(p);
+
+    return 1;
+}
+
+static void capture_wait_listening(int timeout_ms) {
+    struct timespec end;
+    struct capture *p;
+
+    capture_deadline(timeout_ms, &end);
+    while (capture_poll(&end, capture_pending))
+        ;
 
     for (p = HEAD; p; p = p->next) {
         if (p->listening || p->pid <= 0)
@@ -343,35 +304,86 @@ int capture_all_start() {
     return 0;
 }
 
-static void wait_poll(int times) {
-    int i;
+static int capture_reap(struct capture *c, int flags) {
+    int status;
+    pid_t r;
+
+    do {
+        r = waitpid(c->pid, &status, flags);
+    } while (r < 0 && errno == EINTR);
+
+    if (r == 0)
+        return 0;
+
+    c->running = 0;
+
+    if (r != c->pid)
+        return 1;
+
+    if (WIFEXITED(status))
+        po("PID %d exited with code %d\n", c->pid, WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        po("PID %d exited with signal %d\n", c->pid, WTERMSIG(status));
+
+    return 1;
+}
+
+static int capture_alive(struct capture *c) {
+    return c->running && c->err_fd >= 0;
+}
+
+static int capture_reap_closed(void) {
     struct capture *p;
+    int cnt = 0;
 
-    for (i = 0; i < times; ++i) {
-        int j = 0;
-
-        usleep(1000);
-        signal_child(0);
-
-        for (p = HEAD; p; p = p->next)
-            capture_err_read(p);
-
-        // Check if we still have pending processes
-        for (p = HEAD; p; p = p->next) {
-            if (p->running)
-                j++;
-        }
-
-        if (j == 0)
-            break;
+    for (p = HEAD; p; p = p->next) {
+        if (p->running && p->err_fd < 0 && !capture_reap(p, WNOHANG))
+            cnt++;
     }
+
+    return cnt;
+}
+
+static void capture_wait_exit(int timeout_ms) {
+    struct timespec end, left, tick = { 0, 1000000 };
+    int closed;
+
+    capture_deadline(timeout_ms, &end);
+    while (1) {
+        closed = capture_reap_closed();
+
+        if (capture_poll(&end, capture_alive))
+            continue;
+
+        if (!closed || !capture_time_left(&end, &left))
+            break;
+
+        nanosleep(&tick, 0);
+    }
+}
+
+static int capture_signal(int sig, const char *msg) {
+    struct capture *p;
+    int cnt = 0;
+
+    for (p = HEAD; p; p = p->next) {
+        if (!p->running)
+            continue;
+
+        if (msg)
+            po("%s: %d!\n", msg, p->pid);
+
+        kill(p->pid, sig);
+        cnt++;
+    }
+
+    return cnt;
 }
 
 int capture_all_stop() {
     struct capture *p;
     int cnt = 0;
 
-    // Signal all running
     for (p = HEAD; p; p = p->next) {
         if (p->running) {
             cnt++;
@@ -384,26 +396,18 @@ int capture_all_stop() {
         sleep(3);
     }
 
-    signal(SIGCHLD, signal_empty);
+    if (capture_signal(SIGINT, NULL))
+        capture_wait_exit(10000);
 
-    // Signal all running
-    for (p = HEAD; p; p = p->next) {
-        if (p->running) {
-            kill(p->pid, SIGINT);
+    if (capture_signal(SIGTERM, "Killing"))
+        capture_wait_exit(10000);
+
+    if (capture_signal(SIGKILL, "Killing")) {
+        for (p = HEAD; p; p = p->next) {
+            if (p->running)
+                capture_reap(p, 0);
         }
     }
-
-    wait_poll(10000);
-
-    // If processes are still runnign, then kill them
-    for (p = HEAD; p; p = p->next) {
-        if (p->running) {
-            po("Killing: %d!\n", p->pid);
-            kill(p->pid, SIGTERM);
-        }
-    }
-
-    wait_poll(10000);
 
     p = HEAD;
     while (p) {
