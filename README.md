@@ -24,10 +24,17 @@ To learn more, have a look at the help message below.
          the test.  Default is 100ms.
     
       -c <if>,[<snaplen>],[<sync>],[<file>],[cnt]
-         Use tcpdump to capture traffic on an interface while the
-         test is running. If file is not specified, then it will
-         default to './<if>.pcap'
-         tcpdump will be invoked with the following options:
+         Capture traffic on an interface while the test is
+         running. If file is not specified, then it will default
+         to './<if>.pcap'. <sync> is a pcap time stamp type, for
+         example adapter_unsynced, and <cnt> is the maximum number
+         of frames written to the file.
+         The capture is ready before the first frame is sent. It
+         lasts at least the -t period, and then until no frame has
+         been received on any capture interface for 200ms, or at
+         most 3s more.
+         With the env var EF_CAPTURE_TCPDUMP=1, or when ef is built
+         without libpcap, tcpdump is invoked instead:
          tcpdump -i <if> [-s <snaplen>] [-j <sync>] -w <file> -c <cnt>
     
     
