@@ -416,9 +416,7 @@ typedef struct capture {
     buf_t             *tcpdump_cmd;
     buf_t             *exec_cmd;
     pid_t              pid;
-    int                res;
     int                running;
-    int                success;
     int                err_fd;
     int                listening;
     int                err_tail_len;
