@@ -433,6 +433,7 @@ int capture_cnt();
 int capture_add(char *s);
 int capture_all_start();
 int capture_all_stop();
+int capture_use_tcpdump();
 
 #ifdef HAS_LIBPCAP
 int capture_pcap_start(capture_t *head);
