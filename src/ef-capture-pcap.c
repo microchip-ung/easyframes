@@ -16,7 +16,8 @@
 #define CAPTURE_PCAP_SNAPLEN    262144
 #define CAPTURE_PCAP_BUFFER     (32 * 1024 * 1024)
 #define CAPTURE_PCAP_TIMEOUT_MS 10
-#define CAPTURE_PCAP_DRAIN_MS   300
+#define CAPTURE_PCAP_IDLE_MS    200
+#define CAPTURE_PCAP_DRAIN_MS   3000
 
 typedef struct {
     pcap_t        *p;
@@ -28,6 +29,14 @@ typedef struct {
 static pthread_t capture_thread;
 static int capture_thread_running;
 static int capture_stop_fd = -1;
+static int64_t capture_last_rx_ns;
+
+static int64_t capture_now_ns() {
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * NSEC_PER_SEC + now.tv_nsec;
+}
 
 static void capture_pcap_cb(u_char *user, const struct pcap_pkthdr *h,
                             const u_char *bytes) {
@@ -48,9 +57,8 @@ static void capture_pcap_read(struct capture *c) {
     if (!cp || !cp->p)
         return;
 
-    do {
-        r = pcap_dispatch(cp->p, -1, capture_pcap_cb, (u_char *)c);
-    } while (r > 0);
+    while ((r = pcap_dispatch(cp->p, -1, capture_pcap_cb, (u_char *)c)) > 0)
+        __atomic_store_n(&capture_last_rx_ns, capture_now_ns(), __ATOMIC_RELAXED);
 
     if (r == PCAP_ERROR)
         pe("CAPTURE %s: %s\n", c->ifname, pcap_geterr(cp->p));
@@ -219,16 +227,29 @@ int capture_pcap_start(struct capture *head) {
     return 0;
 }
 
-static void capture_pcap_drain(int ms) {
-    struct timespec end, d;
+static void capture_pcap_drain(int idle_ms, int max_ms) {
+    int64_t start = capture_now_ns(), last, end, now;
+    int64_t idle = (int64_t)idle_ms * 1000000L;
+    int64_t max = start + (int64_t)max_ms * 1000000L;
+    struct timespec ts;
 
-    d.tv_sec = ms / 1000;
-    d.tv_nsec = (long)(ms % 1000) * 1000000L;
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    ts_add(&end, &d, &end);
+    while (1) {
+        last = __atomic_load_n(&capture_last_rx_ns, __ATOMIC_RELAXED);
+        if (last < start)
+            last = start;
 
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &end, 0) == EINTR)
-        ;
+        end = last + idle;
+        if (end > max)
+            end = max;
+
+        now = capture_now_ns();
+        if (now >= end)
+            break;
+
+        ts.tv_sec = end / NSEC_PER_SEC;
+        ts.tv_nsec = end % NSEC_PER_SEC;
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, 0);
+    }
 }
 
 void capture_pcap_stop(struct capture *head) {
@@ -236,7 +257,7 @@ void capture_pcap_stop(struct capture *head) {
     struct capture *c;
 
     if (capture_thread_running) {
-        capture_pcap_drain(CAPTURE_PCAP_DRAIN_MS);
+        capture_pcap_drain(CAPTURE_PCAP_IDLE_MS, CAPTURE_PCAP_DRAIN_MS);
 
         if (write(capture_stop_fd, &one, sizeof(one)) != sizeof(one))
             pe("eventfd write: %s\n", strerror(errno));
