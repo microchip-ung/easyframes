@@ -1,0 +1,265 @@
+#define _GNU_SOURCE
+#include "ef.h"
+
+#ifdef HAS_LIBPCAP
+#include <pthread.h>
+#include <poll.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/eventfd.h>
+#include <pcap/pcap.h>
+
+#define CAPTURE_PCAP_SNAPLEN    262144
+#define CAPTURE_PCAP_BUFFER     (32 * 1024 * 1024)
+#define CAPTURE_PCAP_TIMEOUT_MS 10
+#define CAPTURE_PCAP_DRAIN_MS   300
+
+typedef struct {
+    pcap_t        *p;
+    pcap_dumper_t *d;
+    int            fd;
+    unsigned long  captured;
+} capture_pcap_t;
+
+static pthread_t capture_thread;
+static int capture_thread_running;
+static int capture_stop_fd = -1;
+
+static void capture_pcap_cb(u_char *user, const struct pcap_pkthdr *h,
+                            const u_char *bytes) {
+    struct capture *c = (struct capture *)user;
+    capture_pcap_t *cp = c->pcap;
+
+    if (c->count > 0 && cp->captured >= (unsigned long)c->count)
+        return;
+
+    pcap_dump((u_char *)cp->d, h, bytes);
+    cp->captured++;
+}
+
+static void capture_pcap_read(struct capture *c) {
+    capture_pcap_t *cp = c->pcap;
+    int r;
+
+    if (!cp || !cp->p)
+        return;
+
+    do {
+        r = pcap_dispatch(cp->p, -1, capture_pcap_cb, (u_char *)c);
+    } while (r > 0);
+
+    if (r == PCAP_ERROR)
+        pe("CAPTURE %s: %s\n", c->ifname, pcap_geterr(cp->p));
+}
+
+static int capture_pcap_poll_timeout(struct capture *head) {
+    const struct timeval *tv;
+    struct capture *c;
+    int ms = -1, t;
+
+    for (c = head; c; c = c->next) {
+        capture_pcap_t *cp = c->pcap;
+
+        if (!cp)
+            continue;
+
+        tv = pcap_get_required_select_timeout(cp->p);
+        if (!tv)
+            continue;
+
+        t = tv->tv_sec * 1000 + tv->tv_usec / 1000;
+        if (ms < 0 || t < ms)
+            ms = t;
+    }
+
+    return ms;
+}
+
+static void *capture_pcap_thread(void *arg) {
+    struct capture *head = arg, *c;
+    struct pollfd pfds[101];
+    int n, timeout_ms;
+
+    timeout_ms = capture_pcap_poll_timeout(head);
+
+    while (1) {
+        n = 0;
+        pfds[n].fd = capture_stop_fd;
+        pfds[n].events = POLLIN;
+        n++;
+
+        for (c = head; c && n < 101; c = c->next) {
+            capture_pcap_t *cp = c->pcap;
+
+            if (!cp || cp->fd < 0)
+                continue;
+
+            pfds[n].fd = cp->fd;
+            pfds[n].events = POLLIN;
+            n++;
+        }
+
+        if (poll(pfds, n, timeout_ms) < 0 && errno != EINTR) {
+            pe("CAPTURE poll: %s\n", strerror(errno));
+            break;
+        }
+
+        if (pfds[0].revents)
+            break;
+
+        for (c = head; c; c = c->next)
+            capture_pcap_read(c);
+    }
+
+    for (c = head; c; c = c->next)
+        capture_pcap_read(c);
+
+    return 0;
+}
+
+static int capture_pcap_open(struct capture *c) {
+    char err[PCAP_ERRBUF_SIZE];
+    capture_pcap_t *cp;
+    int r, t;
+
+    cp = calloc(1, sizeof(*cp));
+    if (!cp)
+        return -1;
+
+    cp->fd = -1;
+    cp->p = pcap_create(c->ifname, err);
+    if (!cp->p) {
+        pe("CAPTURE %s: %s\n", c->ifname, err);
+        free(cp);
+        return -1;
+    }
+
+    pcap_set_snaplen(cp->p, c->snaplen > 0 ? c->snaplen : CAPTURE_PCAP_SNAPLEN);
+    pcap_set_promisc(cp->p, 1);
+    pcap_set_timeout(cp->p, CAPTURE_PCAP_TIMEOUT_MS);
+    pcap_set_buffer_size(cp->p, CAPTURE_PCAP_BUFFER);
+
+    if (c->tstamp) {
+        t = pcap_tstamp_type_name_to_val(c->tstamp);
+        if (t == PCAP_ERROR) {
+            pe("CAPTURE %s: invalid time stamp type %s\n", c->ifname, c->tstamp);
+            goto err;
+        }
+
+        if (pcap_set_tstamp_type(cp->p, t) != 0)
+            pe("CAPTURE %s: WARNING: time stamp type %s not supported\n",
+               c->ifname, c->tstamp);
+    }
+
+    r = pcap_activate(cp->p);
+    if (r < 0) {
+        pe("CAPTURE %s: %s: %s\n", c->ifname, pcap_statustostr(r),
+           pcap_geterr(cp->p));
+        goto err;
+    }
+
+    if (r > 0)
+        pe("CAPTURE %s: WARNING: %s: %s\n", c->ifname, pcap_statustostr(r),
+           pcap_geterr(cp->p));
+
+    if (pcap_setnonblock(cp->p, 1, err) < 0) {
+        pe("CAPTURE %s: %s\n", c->ifname, err);
+        goto err;
+    }
+
+    cp->d = pcap_dump_open(cp->p, (char *)c->file->data);
+    if (!cp->d) {
+        pe("CAPTURE %s: %s\n", c->ifname, pcap_geterr(cp->p));
+        goto err;
+    }
+
+    cp->fd = pcap_get_selectable_fd(cp->p);
+    c->pcap = cp;
+    po("CAPTURE %16s -> %s\n", c->ifname, (char *)c->file->data);
+
+    return 0;
+
+err:
+    pcap_close(cp->p);
+    free(cp);
+    return -1;
+}
+
+int capture_pcap_start(struct capture *head) {
+    struct capture *c;
+    int n = 0;
+
+    for (c = head; c; c = c->next) {
+        if (capture_pcap_open(c) == 0)
+            n++;
+    }
+
+    if (!n)
+        return 0;
+
+    capture_stop_fd = eventfd(0, EFD_CLOEXEC);
+    if (capture_stop_fd < 0) {
+        pe("eventfd: %s\n", strerror(errno));
+        return -1;
+    }
+
+    if (pthread_create(&capture_thread, 0, capture_pcap_thread, head) != 0) {
+        pe("pthread_create failed\n");
+        close(capture_stop_fd);
+        capture_stop_fd = -1;
+        return -1;
+    }
+
+    capture_thread_running = 1;
+
+    return 0;
+}
+
+static void capture_pcap_drain(int ms) {
+    struct timespec end, d;
+
+    d.tv_sec = ms / 1000;
+    d.tv_nsec = (long)(ms % 1000) * 1000000L;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    ts_add(&end, &d, &end);
+
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &end, 0) == EINTR)
+        ;
+}
+
+void capture_pcap_stop(struct capture *head) {
+    uint64_t one = 1;
+    struct capture *c;
+
+    if (capture_thread_running) {
+        capture_pcap_drain(CAPTURE_PCAP_DRAIN_MS);
+
+        if (write(capture_stop_fd, &one, sizeof(one)) != sizeof(one))
+            pe("eventfd write: %s\n", strerror(errno));
+
+        pthread_join(capture_thread, 0);
+        capture_thread_running = 0;
+    }
+
+    if (capture_stop_fd >= 0) {
+        close(capture_stop_fd);
+        capture_stop_fd = -1;
+    }
+
+    for (c = head; c; c = c->next) {
+        capture_pcap_t *cp = c->pcap;
+
+        if (!cp)
+            continue;
+
+        pcap_dump_close(cp->d);
+        pcap_close(cp->p);
+        free(cp);
+        c->pcap = 0;
+    }
+}
+#endif

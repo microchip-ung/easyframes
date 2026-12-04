@@ -415,6 +415,12 @@ typedef struct capture {
     struct capture    *next;
     buf_t             *tcpdump_cmd;
     buf_t             *exec_cmd;
+    buf_t             *file;
+    const char        *ifname;
+    const char        *tstamp;
+    int                snaplen;
+    int                count;
+    void              *pcap;
     pid_t              pid;
     int                running;
     int                err_fd;
@@ -427,6 +433,11 @@ int capture_cnt();
 int capture_add(char *s);
 int capture_all_start();
 int capture_all_stop();
+
+#ifdef HAS_LIBPCAP
+int capture_pcap_start(capture_t *head);
+void capture_pcap_stop(capture_t *head);
+#endif
 
 #ifdef __cplusplus
 }

@@ -99,11 +99,11 @@ int capture_add(char *s) {
     b_old = b;
     b = bprintf("%s -w %s", b_old->data, b_tmp->data);
     bfree(b_old);
-    bfree(b_tmp);
-    b_tmp = 0;
     b_old = 0;
-    if (!b)
+    if (!b) {
+        bfree(b_tmp);
         return -1;
+    }
 
     // Count
     if (s_elements[4] && *s_elements[4]) {
@@ -111,28 +111,30 @@ int capture_add(char *s) {
         b = bprintf("%s -c %s", b_old->data, s_elements[4]);
         bfree(b_old);
         b_old = 0;
-        if (!b)
+        if (!b) {
+            bfree(b_tmp);
             return -1;
+        }
     }
-
-
-    //b_old = b;
-    //b = bprintf("%s > /dev/null", b_old->data);
-    //bfree(b_old);
-    //b_old = 0;
-
 
     c = calloc(1, sizeof(*c));
 
     if (!c) {
         bfree(b);
+        bfree(b_tmp);
         return -1;
     }
 
     c->tcpdump_cmd = b;
+    c->file = b_tmp;
+    c->ifname = s_elements[0];
+    c->snaplen = s_elements[1] && *s_elements[1] ? atoi(s_elements[1]) : 0;
+    c->tstamp = s_elements[2] && *s_elements[2] ? s_elements[2] : 0;
+    c->count = s_elements[4] && *s_elements[4] ? atoi(s_elements[4]) : 0;
     c->exec_cmd = bprintf("exec %s", b->data);
     if (!c->exec_cmd) {
         bfree(b);
+        bfree(b_tmp);
         free(c);
         return -1;
     }
@@ -294,16 +296,13 @@ static void capture_wait_listening(int timeout_ms) {
     }
 }
 
-int capture_all_start() {
+static void tcpdump_all_start() {
     struct capture *p;
 
     for (p = HEAD; p; p = p->next)
         capture_start(p);
 
-    if (HEAD)
-        capture_wait_listening(3000);
-
-    return 0;
+    capture_wait_listening(3000);
 }
 
 static int capture_reap(struct capture *c, int flags) {
@@ -382,7 +381,7 @@ static int capture_signal(int sig, const char *msg) {
     return cnt;
 }
 
-int capture_all_stop() {
+static void tcpdump_all_stop() {
     struct timespec end;
     struct capture *p;
 
@@ -403,16 +402,61 @@ int capture_all_stop() {
         }
     }
 
+    for (p = HEAD; p; p = p->next) {
+        capture_err_read(p);
+        capture_err_close(p);
+    }
+}
+
+static int capture_use_tcpdump() {
+#ifdef HAS_LIBPCAP
+    const char *env = getenv("EF_CAPTURE_TCPDUMP");
+
+    return env && *env && strcmp(env, "0") != 0;
+#else
+    return 1;
+#endif
+}
+
+int capture_all_start() {
+    if (!HEAD)
+        return 0;
+
+    if (capture_use_tcpdump()) {
+        tcpdump_all_start();
+        return 0;
+    }
+
+#ifdef HAS_LIBPCAP
+    return capture_pcap_start(HEAD);
+#else
+    return 0;
+#endif
+}
+
+int capture_all_stop() {
+    struct capture *p;
+
+    if (!HEAD)
+        return 0;
+
+    if (capture_use_tcpdump())
+        tcpdump_all_stop();
+#ifdef HAS_LIBPCAP
+    else
+        capture_pcap_stop(HEAD);
+#endif
+
     p = HEAD;
     while (p) {
         struct capture *pp = p;
         p = p->next;
-        capture_err_read(pp);
-        capture_err_close(pp);
         bfree(pp->tcpdump_cmd);
         bfree(pp->exec_cmd);
+        bfree(pp->file);
         free(pp);
     }
+    HEAD = 0;
 
     return 0;
 }
