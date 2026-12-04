@@ -419,6 +419,10 @@ typedef struct capture {
     int                res;
     int                running;
     int                success;
+    int                err_fd;
+    int                listening;
+    int                err_tail_len;
+    char               err_tail[16];
 } capture_t;
 
 int capture_cnt();
