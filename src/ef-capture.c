@@ -12,6 +12,8 @@
 #include "ef.h"
 
 
+#define CAPTURE_DRAIN_MS 1200
+
 static struct capture *HEAD = 0;
 
 int capture_cnt() {
@@ -381,20 +383,12 @@ static int capture_signal(int sig, const char *msg) {
 }
 
 int capture_all_stop() {
+    struct timespec end;
     struct capture *p;
-    int cnt = 0;
 
-    for (p = HEAD; p; p = p->next) {
-        if (p->running) {
-            cnt++;
-        }
-    }
-
-    if (cnt) {
-        // Apparently it take some time from the frame is received until it find
-        // its way to pcap file.
-        sleep(3);
-    }
+    capture_deadline(CAPTURE_DRAIN_MS, &end);
+    while (capture_poll(&end, capture_alive))
+        ;
 
     if (capture_signal(SIGINT, NULL))
         capture_wait_exit(10000);
