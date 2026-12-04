@@ -18,6 +18,7 @@
 #define CAPTURE_PCAP_TIMEOUT_MS 10
 #define CAPTURE_PCAP_IDLE_MS    200
 #define CAPTURE_PCAP_DRAIN_MS   3000
+#define CAPTURE_PCAP_COUNT_MS   6000
 
 typedef struct {
     pcap_t        *p;
@@ -30,6 +31,9 @@ static pthread_t capture_thread;
 static int capture_thread_running;
 static int capture_stop_fd = -1;
 static int64_t capture_last_rx_ns;
+static int64_t capture_start_ns;
+static pthread_mutex_t capture_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t capture_cond;
 
 static int64_t capture_now_ns() {
     struct timespec now;
@@ -47,7 +51,7 @@ static void capture_pcap_cb(u_char *user, const struct pcap_pkthdr *h,
         return;
 
     pcap_dump((u_char *)cp->d, h, bytes);
-    cp->captured++;
+    __atomic_store_n(&cp->captured, cp->captured + 1, __ATOMIC_RELAXED);
 }
 
 static void capture_pcap_read(struct capture *c) {
@@ -57,8 +61,12 @@ static void capture_pcap_read(struct capture *c) {
     if (!cp || !cp->p)
         return;
 
-    while ((r = pcap_dispatch(cp->p, -1, capture_pcap_cb, (u_char *)c)) > 0)
+    while ((r = pcap_dispatch(cp->p, -1, capture_pcap_cb, (u_char *)c)) > 0) {
         __atomic_store_n(&capture_last_rx_ns, capture_now_ns(), __ATOMIC_RELAXED);
+        pthread_mutex_lock(&capture_lock);
+        pthread_cond_broadcast(&capture_cond);
+        pthread_mutex_unlock(&capture_lock);
+    }
 
     if (r == PCAP_ERROR)
         pe("CAPTURE %s: %s\n", c->ifname, pcap_geterr(cp->p));
@@ -198,8 +206,11 @@ err:
 }
 
 int capture_pcap_start(struct capture *head) {
+    pthread_condattr_t attr;
     struct capture *c;
     int n = 0;
+
+    capture_start_ns = capture_now_ns();
 
     for (c = head; c; c = c->next) {
         if (capture_pcap_open(c) == 0)
@@ -209,14 +220,21 @@ int capture_pcap_start(struct capture *head) {
     if (!n)
         return 0;
 
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&capture_cond, &attr);
+    pthread_condattr_destroy(&attr);
+
     capture_stop_fd = eventfd(0, EFD_CLOEXEC);
     if (capture_stop_fd < 0) {
         pe("eventfd: %s\n", strerror(errno));
+        pthread_cond_destroy(&capture_cond);
         return -1;
     }
 
     if (pthread_create(&capture_thread, 0, capture_pcap_thread, head) != 0) {
         pe("pthread_create failed\n");
+        pthread_cond_destroy(&capture_cond);
         close(capture_stop_fd);
         capture_stop_fd = -1;
         return -1;
@@ -227,20 +245,43 @@ int capture_pcap_start(struct capture *head) {
     return 0;
 }
 
-static void capture_pcap_drain(int idle_ms, int max_ms) {
+static int capture_pcap_count_pending(struct capture *head) {
+    struct capture *c;
+
+    for (c = head; c; c = c->next) {
+        capture_pcap_t *cp = c->pcap;
+
+        if (cp && c->count > 0 &&
+            __atomic_load_n(&cp->captured, __ATOMIC_RELAXED) < (unsigned long)c->count)
+            return 1;
+    }
+
+    return 0;
+}
+
+static void capture_pcap_drain(struct capture *head) {
     int64_t start = capture_now_ns(), last, end, now;
-    int64_t idle = (int64_t)idle_ms * 1000000L;
-    int64_t max = start + (int64_t)max_ms * 1000000L;
+    int64_t idle = (int64_t)CAPTURE_PCAP_IDLE_MS * 1000000L;
+    int64_t max = start + (int64_t)CAPTURE_PCAP_DRAIN_MS * 1000000L;
+    int64_t count_max = capture_start_ns + (int64_t)CAPTURE_PCAP_COUNT_MS * 1000000L;
     struct timespec ts;
 
-    while (1) {
-        last = __atomic_load_n(&capture_last_rx_ns, __ATOMIC_RELAXED);
-        if (last < start)
-            last = start;
+    if (count_max < max)
+        count_max = max;
 
-        end = last + idle;
-        if (end > max)
-            end = max;
+    pthread_mutex_lock(&capture_lock);
+    while (1) {
+        if (capture_pcap_count_pending(head)) {
+            end = count_max;
+        } else {
+            last = __atomic_load_n(&capture_last_rx_ns, __ATOMIC_RELAXED);
+            if (last < start)
+                last = start;
+
+            end = last + idle;
+            if (end > max)
+                end = max;
+        }
 
         now = capture_now_ns();
         if (now >= end)
@@ -248,8 +289,9 @@ static void capture_pcap_drain(int idle_ms, int max_ms) {
 
         ts.tv_sec = end / NSEC_PER_SEC;
         ts.tv_nsec = end % NSEC_PER_SEC;
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, 0);
+        pthread_cond_timedwait(&capture_cond, &capture_lock, &ts);
     }
+    pthread_mutex_unlock(&capture_lock);
 }
 
 static void capture_pcap_stats(struct capture *c) {
@@ -271,12 +313,13 @@ void capture_pcap_stop(struct capture *head) {
     struct capture *c;
 
     if (capture_thread_running) {
-        capture_pcap_drain(CAPTURE_PCAP_IDLE_MS, CAPTURE_PCAP_DRAIN_MS);
+        capture_pcap_drain(head);
 
         if (write(capture_stop_fd, &one, sizeof(one)) != sizeof(one))
             pe("eventfd write: %s\n", strerror(errno));
 
         pthread_join(capture_thread, 0);
+        pthread_cond_destroy(&capture_cond);
         capture_thread_running = 0;
     }
 

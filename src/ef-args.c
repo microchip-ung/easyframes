@@ -147,7 +147,8 @@ void print_help() {
     po("     The capture is ready before the first frame is sent. It\n");
     po("     lasts at least the -t period, and then until no frame has\n");
     po("     been received on any capture interface for 200ms, or at\n");
-    po("     most 3s more.\n");
+    po("     most 3s more. A capture with <cnt> lasts until it has\n");
+    po("     <cnt> frames, or at most 6s after it started.\n");
     po("     With the env var EF_CAPTURE_TCPDUMP=1, or when ef is built\n");
     po("     without libpcap, tcpdump is invoked instead:\n");
     po("     tcpdump -i <if> [-s <snaplen>] [-j <sync>] -w <file> -c <cnt>\n");
