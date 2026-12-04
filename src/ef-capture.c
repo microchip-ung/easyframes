@@ -408,7 +408,7 @@ static void tcpdump_all_stop() {
     }
 }
 
-static int capture_use_tcpdump() {
+int capture_use_tcpdump() {
 #ifdef HAS_LIBPCAP
     const char *env = getenv("EF_CAPTURE_TCPDUMP");
 

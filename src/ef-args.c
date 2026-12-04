@@ -5,6 +5,9 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <getopt.h>
+#ifdef HAS_LIBPCAP
+#include <pcap/pcap.h>
+#endif
 
 int argc_frame(int argc, const char *argv[], frame_t *f) {
     int i, j, res, offset;
@@ -90,6 +93,14 @@ void cmd_destruct(cmd_t *c) {
 
 void print_version() {
     po("ef version: %s\n", gGIT_VERSION);
+#ifdef HAS_LIBPCAP
+    if (capture_use_tcpdump())
+        po("capture: tcpdump, selected by EF_CAPTURE_TCPDUMP\n");
+    else
+        po("capture: in process, %s\n", pcap_lib_version());
+#else
+    po("capture: tcpdump, built without libpcap\n");
+#endif
 }
 
 void print_help() {
