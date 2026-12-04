@@ -418,6 +418,8 @@ typedef struct capture {
     int                res;
     int                running;
     int                success;
+    int                err_fd;
+    int                ready;
 } capture_t;
 
 int capture_cnt();

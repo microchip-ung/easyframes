@@ -132,7 +132,7 @@ void print_help() {
     po("     test is running. If file is not specified, then it will\n");
     po("     default to './<if>.pcap'\n");
     po("     tcpdump will be invoked with the following options:\n");
-    po("     tcpdump -i <if> [-s <snaplen>] [-j <sync>] -w <file> -c <cnt>\n");
+    po("     tcpdump --immediate-mode -i <if> [-s <snaplen>] [-j <sync>] -w <file> -c <cnt>\n");
     po("\n");
     po("\n");
     po("Valid commands:\n");
