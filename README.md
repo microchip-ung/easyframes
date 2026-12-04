@@ -32,7 +32,8 @@ To learn more, have a look at the help message below.
          The capture is ready before the first frame is sent. It
          lasts at least the -t period, and then until no frame has
          been received on any capture interface for 200ms, or at
-         most 3s more.
+         most 3s more. A capture with <cnt> lasts until it has
+         <cnt> frames, or at most 6s after it started.
          With the env var EF_CAPTURE_TCPDUMP=1, or when ef is built
          without libpcap, tcpdump is invoked instead:
          tcpdump -i <if> [-s <snaplen>] [-j <sync>] -w <file> -c <cnt>

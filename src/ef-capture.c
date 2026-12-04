@@ -13,6 +13,8 @@
 
 
 #define CAPTURE_DRAIN_MS 1200
+#define CAPTURE_COUNT_MS 6000
+#define CAPTURE_COUNT_STOP_MS 3000
 
 static struct capture *HEAD = 0;
 
@@ -296,8 +298,12 @@ static void capture_wait_listening(int timeout_ms) {
     }
 }
 
+static struct timespec capture_count_end;
+
 static void tcpdump_all_start() {
     struct capture *p;
+
+    capture_deadline(CAPTURE_COUNT_MS, &capture_count_end);
 
     for (p = HEAD; p; p = p->next)
         capture_start(p);
@@ -381,12 +387,23 @@ static int capture_signal(int sig, const char *msg) {
     return cnt;
 }
 
+static int capture_count_alive(struct capture *c) {
+    return capture_alive(c) && c->count > 0;
+}
+
 static void tcpdump_all_stop() {
     struct timespec end;
     struct capture *p;
 
+    capture_deadline(CAPTURE_COUNT_STOP_MS, &end);
+    if (ts_less(&capture_count_end, &end))
+        capture_count_end = end;
+
     capture_deadline(CAPTURE_DRAIN_MS, &end);
     while (capture_poll(&end, capture_alive))
+        ;
+
+    while (capture_poll(&capture_count_end, capture_count_alive))
         ;
 
     if (capture_signal(SIGINT, NULL))
