@@ -252,6 +252,20 @@ static void capture_pcap_drain(int idle_ms, int max_ms) {
     }
 }
 
+static void capture_pcap_stats(struct capture *c) {
+    capture_pcap_t *cp = c->pcap;
+    struct pcap_stat st;
+
+    if (pcap_stats(cp->p, &st) < 0) {
+        po("CAPTURE %16s: %lu packets captured\n", c->ifname, cp->captured);
+        return;
+    }
+
+    po("CAPTURE %16s: %lu packets captured, %u received by filter, "
+       "%u dropped by kernel\n", c->ifname, cp->captured, st.ps_recv,
+       st.ps_drop);
+}
+
 void capture_pcap_stop(struct capture *head) {
     uint64_t one = 1;
     struct capture *c;
@@ -277,6 +291,7 @@ void capture_pcap_stop(struct capture *head) {
         if (!cp)
             continue;
 
+        capture_pcap_stats(c);
         pcap_dump_close(cp->d);
         pcap_close(cp->p);
         free(cp);
