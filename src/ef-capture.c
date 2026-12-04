@@ -136,6 +136,12 @@ int capture_add(char *s) {
     }
 
     c->tcpdump_cmd = b;
+    c->exec_cmd = bprintf("exec %s", b->data);
+    if (!c->exec_cmd) {
+        bfree(b);
+        free(c);
+        return -1;
+    }
     capture_push(c);
 
     return 0;
@@ -171,11 +177,9 @@ void signal_child(int sig) {
     }
 }
 
-static int capture_execl(const char *c) {
-    int res;
-
-    res = execl("/bin/bash", "bash", "-c", c, (char *) NULL);
-    return res;
+static void capture_execl(const char *c) {
+    execl("/bin/bash", "bash", "-c", c, (char *) NULL);
+    _exit(127);
 }
 
 static int capture_start(struct capture *c) {
@@ -185,7 +189,7 @@ static int capture_start(struct capture *c) {
     pid = fork();
 
     if (pid == 0) {
-        return capture_execl((char *)c->tcpdump_cmd->data);
+        capture_execl((char *)c->exec_cmd->data);
     }
 
     if (pid > 0) {
@@ -278,6 +282,7 @@ int capture_all_stop() {
         struct capture *pp = p;
         p = p->next;
         bfree(pp->tcpdump_cmd);
+        bfree(pp->exec_cmd);
         free(pp);
     }
 

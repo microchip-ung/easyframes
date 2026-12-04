@@ -414,6 +414,7 @@ struct capture;
 typedef struct capture {
     struct capture    *next;
     buf_t             *tcpdump_cmd;
+    buf_t             *exec_cmd;
     pid_t              pid;
     int                res;
     int                running;
