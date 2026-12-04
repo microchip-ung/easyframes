@@ -1,8 +1,14 @@
+#define _GNU_SOURCE
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
 #include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <time.h>
 #include "ef.h"
 
 
@@ -142,6 +148,7 @@ int capture_add(char *s) {
         free(c);
         return -1;
     }
+    c->err_fd = -1;
     capture_push(c);
 
     return 0;
@@ -182,38 +189,156 @@ static void capture_execl(const char *c) {
     _exit(127);
 }
 
+static void capture_err_close(struct capture *c) {
+    if (c->err_fd >= 0) {
+        close(c->err_fd);
+        c->err_fd = -1;
+    }
+}
+
+static void capture_err_read(struct capture *c) {
+    static const char key[] = "listening on";
+    char buf[sizeof(c->err_tail) + 1024 + 1];
+    ssize_t n;
+    int len;
+
+    while (c->err_fd >= 0) {
+        len = c->err_tail_len;
+        memcpy(buf, c->err_tail, len);
+
+        n = read(c->err_fd, buf + len, sizeof(buf) - len - 1);
+        if (n < 0 && errno == EINTR)
+            continue;
+
+        if (n < 0 && errno == EAGAIN)
+            return;
+
+        if (n <= 0) {
+            capture_err_close(c);
+            return;
+        }
+
+        fwrite(buf + len, 1, n, stderr);
+        len += n;
+        buf[len] = 0;
+
+        if (strstr(buf, key))
+            c->listening = 1;
+
+        c->err_tail_len = len < (int)sizeof(key) - 1 ? len : (int)sizeof(key) - 1;
+        memcpy(c->err_tail, buf + len - c->err_tail_len, c->err_tail_len);
+    }
+}
+
 static int capture_start(struct capture *c) {
+    int fds[2];
     int pid;
+
     signal(SIGCHLD, &signal_child);
 
+    if (pipe2(fds, O_CLOEXEC) < 0) {
+        pe("pipe2: %s\n", strerror(errno));
+        return -1;
+    }
+
+    fflush(stdout);
+    fflush(stderr);
     pid = fork();
 
     if (pid == 0) {
+        dup2(fds[1], 2);
         capture_execl((char *)c->exec_cmd->data);
     }
 
-    if (pid > 0) {
-        c->pid = pid;
-        c->running = 1;
-        po("PID %d -> %s\n", c->pid, c->tcpdump_cmd->data);
+    close(fds[1]);
+
+    if (pid < 0) {
+        pe("fork: %s\n", strerror(errno));
+        close(fds[0]);
+        return -1;
     }
+
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+    c->err_fd = fds[0];
+    c->pid = pid;
+    c->running = 1;
+    po("PID %d -> %s\n", c->pid, c->tcpdump_cmd->data);
 
     return c->pid;
 }
 
+static int capture_pending(struct capture *c) {
+    return c->err_fd >= 0 && !c->listening;
+}
+
+static void capture_deadline(int ms, struct timespec *end) {
+    struct timespec now, d;
+
+    d.tv_sec = ms / 1000;
+    d.tv_nsec = (long)(ms % 1000) * 1000000L;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    ts_add(&now, &d, end);
+}
+
+static int capture_time_left(const struct timespec *end, struct timespec *left) {
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!ts_less(&now, end))
+        return 0;
+
+    ts_sub(end, &now, left);
+    return 1;
+}
+
+static void capture_wait_listening(int timeout_ms) {
+    struct timespec ts_end, ts_left;
+    struct pollfd pfds[100];
+    struct capture *p;
+    int n;
+
+    capture_deadline(timeout_ms, &ts_end);
+
+    while (1) {
+        n = 0;
+        for (p = HEAD; p && n < 100; p = p->next) {
+            if (!capture_pending(p))
+                continue;
+
+            pfds[n].fd = p->err_fd;
+            pfds[n].events = POLLIN;
+            n++;
+        }
+
+        if (n == 0 || !capture_time_left(&ts_end, &ts_left))
+            break;
+
+        if (ppoll(pfds, n, &ts_left, NULL) < 0 && errno != EINTR)
+            break;
+
+        for (p = HEAD; p; p = p->next)
+            capture_err_read(p);
+    }
+
+    for (p = HEAD; p; p = p->next) {
+        if (p->listening || p->pid <= 0)
+            continue;
+
+        if (p->err_fd < 0)
+            pe("PID %d exited before it was listening\n", p->pid);
+        else
+            pe("PID %d not listening after %d ms\n", p->pid, timeout_ms);
+    }
+}
+
 int capture_all_start() {
-    struct capture *p = HEAD;
+    struct capture *p;
 
-    while (p) {
+    for (p = HEAD; p; p = p->next)
         capture_start(p);
-        p = p->next;
-    }
 
-    if (HEAD) {
-        // We need to wait a bit before tcpdump is ready to capture frames
-        // TODO, read the output from tcpdump instead
-        sleep(3);
-    }
+    if (HEAD)
+        capture_wait_listening(3000);
 
     return 0;
 }
@@ -227,6 +352,9 @@ static void wait_poll(int times) {
 
         usleep(1000);
         signal_child(0);
+
+        for (p = HEAD; p; p = p->next)
+            capture_err_read(p);
 
         // Check if we still have pending processes
         for (p = HEAD; p; p = p->next) {
@@ -281,6 +409,8 @@ int capture_all_stop() {
     while (p) {
         struct capture *pp = p;
         p = p->next;
+        capture_err_read(pp);
+        capture_err_close(pp);
         bfree(pp->tcpdump_cmd);
         bfree(pp->exec_cmd);
         free(pp);
