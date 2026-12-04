@@ -64,6 +64,7 @@ add_library(libef STATIC
     src/ef-arp.c
     src/ef-buf.c
     src/ef-capture.c
+    src/ef-capture-pcap.c
     src/ef-coap.c
     src/ef-eth.c
     src/ef-exec.c
@@ -91,7 +92,8 @@ add_library(libef STATIC
     ${version_file}
 )
 
-target_link_libraries(libef ${_LIBPCAP})
+find_package(Threads REQUIRED)
+target_link_libraries(libef ${_LIBPCAP} Threads::Threads)
 
 
 add_executable(ef src/main.c) # todo, rename to main.c
