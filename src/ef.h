@@ -420,6 +420,7 @@ typedef struct capture {
     int                success;
     int                err_fd;
     int                ready;
+    int                count;
 } capture_t;
 
 int capture_cnt();

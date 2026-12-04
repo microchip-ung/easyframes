@@ -28,7 +28,7 @@ To learn more, have a look at the help message below.
          test is running. If file is not specified, then it will
          default to './<if>.pcap'
          tcpdump will be invoked with the following options:
-         tcpdump -i <if> [-s <snaplen>] [-j <sync>] -w <file> -c <cnt>
+         tcpdump --immediate-mode -i <if> [-s <snaplen>] [-j <sync>] -w <file> -c <cnt>
     
     
     Valid commands:

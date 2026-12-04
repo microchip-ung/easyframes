@@ -10,6 +10,7 @@
 
 
 static struct capture *HEAD = 0;
+static long START_MS = 0;
 
 int capture_cnt() {
     int i = 0;
@@ -140,6 +141,8 @@ int capture_add(char *s) {
 
     c->tcpdump_cmd = b;
     c->err_fd = -1;
+    if (s_elements[4] && *s_elements[4])
+        c->count = atoi(s_elements[4]);
     capture_push(c);
 
     return 0;
@@ -255,6 +258,40 @@ static long capture_ms_now() {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
+static void capture_sleep_until(long deadline_ms) {
+    struct timespec ts;
+
+    ts.tv_sec = deadline_ms / 1000;
+    ts.tv_nsec = (deadline_ms % 1000) * 1000000L;
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR)
+        ;
+}
+
+static void capture_count_wait(long drain_end_ms) {
+    struct capture *p;
+    long deadline = START_MS + 6000;
+    long now;
+    int pending;
+
+    if (deadline < drain_end_ms + 3000)
+        deadline = drain_end_ms + 3000;
+
+    while ((now = capture_ms_now()) < deadline) {
+        signal_child(0);
+        pending = 0;
+        for (p = HEAD; p; p = p->next) {
+            capture_err_drain(p);
+            if (p->running && p->count > 0)
+                pending++;
+        }
+
+        if (pending == 0)
+            return;
+
+        capture_sleep_until((now + 10 < deadline) ? now + 10 : deadline);
+    }
+}
+
 static void capture_ready_wait(int timeout_ms) {
     struct pollfd pfd[64];
     struct capture *p;
@@ -292,6 +329,7 @@ int capture_all_start() {
     struct capture *p = HEAD;
     int all_ready = 1;
 
+    START_MS = capture_ms_now();
     while (p) {
         capture_start(p);
         p = p->next;
@@ -349,7 +387,9 @@ int capture_all_stop() {
     if (cnt) {
         // Apparently it take some time from the frame is received until it find
         // its way to pcap file.
-        usleep(300000);
+        long drain_end = capture_ms_now() + 300;
+        capture_sleep_until(drain_end);
+        capture_count_wait(drain_end);
     }
 
     signal(SIGCHLD, signal_empty);
