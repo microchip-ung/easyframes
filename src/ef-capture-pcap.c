@@ -54,14 +54,30 @@ static void capture_pcap_cb(u_char *user, const struct pcap_pkthdr *h,
     __atomic_store_n(&cp->captured, cp->captured + 1, __ATOMIC_RELAXED);
 }
 
+static int capture_pcap_done(struct capture *c) {
+    capture_pcap_t *cp = c->pcap;
+
+    return c->count > 0 &&
+           __atomic_load_n(&cp->captured, __ATOMIC_RELAXED) >= (unsigned long)c->count;
+}
+
 static void capture_pcap_read(struct capture *c) {
     capture_pcap_t *cp = c->pcap;
-    int r;
+    int r, done;
 
     if (!cp || !cp->p)
         return;
 
-    while ((r = pcap_dispatch(cp->p, -1, capture_pcap_cb, (u_char *)c)) > 0) {
+    while (1) {
+        done = capture_pcap_done(c);
+
+        r = pcap_dispatch(cp->p, -1, capture_pcap_cb, (u_char *)c);
+        if (r <= 0)
+            break;
+
+        if (done)
+            continue;
+
         __atomic_store_n(&capture_last_rx_ns, capture_now_ns(), __ATOMIC_RELAXED);
         pthread_mutex_lock(&capture_lock);
         pthread_cond_broadcast(&capture_cond);
@@ -249,10 +265,18 @@ static int capture_pcap_count_pending(struct capture *head) {
     struct capture *c;
 
     for (c = head; c; c = c->next) {
-        capture_pcap_t *cp = c->pcap;
+        if (c->pcap && c->count > 0 && !capture_pcap_done(c))
+            return 1;
+    }
 
-        if (cp && c->count > 0 &&
-            __atomic_load_n(&cp->captured, __ATOMIC_RELAXED) < (unsigned long)c->count)
+    return 0;
+}
+
+static int capture_pcap_uncounted(struct capture *head) {
+    struct capture *c;
+
+    for (c = head; c; c = c->next) {
+        if (c->pcap && c->count <= 0)
             return 1;
     }
 
@@ -273,6 +297,8 @@ static void capture_pcap_drain(struct capture *head) {
     while (1) {
         if (capture_pcap_count_pending(head)) {
             end = count_max;
+        } else if (!capture_pcap_uncounted(head)) {
+            break;
         } else {
             last = __atomic_load_n(&capture_last_rx_ns, __ATOMIC_RELAXED);
             if (last < start)
