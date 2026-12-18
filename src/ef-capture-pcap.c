@@ -78,8 +78,8 @@ static void capture_pcap_read(struct capture *c) {
         if (done)
             continue;
 
-        __atomic_store_n(&capture_last_rx_ns, capture_now_ns(), __ATOMIC_RELAXED);
         pthread_mutex_lock(&capture_lock);
+        capture_last_rx_ns = capture_now_ns();
         pthread_cond_broadcast(&capture_cond);
         pthread_mutex_unlock(&capture_lock);
     }
@@ -300,7 +300,7 @@ static void capture_pcap_drain(struct capture *head) {
         } else if (!capture_pcap_uncounted(head)) {
             break;
         } else {
-            last = __atomic_load_n(&capture_last_rx_ns, __ATOMIC_RELAXED);
+            last = capture_last_rx_ns;
             if (last < start)
                 last = start;
 
